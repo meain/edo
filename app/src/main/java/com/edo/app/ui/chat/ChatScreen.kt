@@ -524,8 +524,8 @@ fun ChatScreen(
                         if (usage != null && !usage.isEmpty) {
                             Text(
                                 text = listOfNotNull(
-                                    contextTokens?.let { "${formatTokens(it)} context" },
-                                    usage.label(),
+                                    contextTokens?.let { "${formatTokens(it)} ctx" },
+                                    usage.compactLabel(),
                                 ).joinToString(" · "),
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,

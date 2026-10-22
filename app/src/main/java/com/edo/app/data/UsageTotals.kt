@@ -25,6 +25,12 @@ data class UsageTotals(
         costLabel()?.let { append(" · ").append(it) }
     }
 
+    /** "↑12k ↓1.2k · $0.04": the same figures as [label], short enough for the chat top bar. */
+    fun compactLabel(): String = buildString {
+        append("↑").append(formatTokens(inputTokens)).append(" ↓").append(formatTokens(outputTokens))
+        costLabel()?.let { append(" · ").append(it) }
+    }
+
     /** "$0.04", "$0.04+" for a lower bound, or null when nothing is priced. */
     fun costLabel(): String? = when {
         costUsd > 0 -> formatCost(costUsd) + if (partial) "+" else ""
