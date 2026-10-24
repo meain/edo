@@ -2,6 +2,10 @@ package com.edo.app.llm
 
 import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.test.runTest
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -97,12 +101,29 @@ class AnthropicStreamTest {
         )
         val tools = listOf(ToolSpec("read_file", "reads", """{"type":"object"}"""))
         val body = AnthropicClient.buildRequestJson("m", "sys", convo, tools, 100)
-        assertTrue(body.contains("\"system\":\"sys\""))
+        assertTrue(body.contains("\"text\":\"sys\""))
         assertTrue(body.contains("\"type\":\"image\""))
         assertTrue(body.contains("\"media_type\":\"image/png\""))
         assertTrue(body.contains("\"data\":\"AAA\""))
         assertTrue(body.contains("\"tools\""))
         assertTrue(body.contains("\"input_schema\""))
         assertTrue(body.contains("\"stream\":true"))
+    }
+
+    @Test
+    fun marksSystemAndLastMessageBlockForCaching() {
+        val convo = listOf(
+            ConvMessage(Role.User, listOf(Block.Text("first"))),
+            ConvMessage(Role.Assistant, listOf(Block.Text("ok"))),
+            ConvMessage(Role.User, listOf(Block.Text("a"), Block.Text("b"))),
+        )
+        val body = Json.parseToJsonElement(AnthropicClient.buildRequestJson("m", "sys", convo, emptyList(), 100)).jsonObject
+        val system = body["system"]!!.jsonArray.single().jsonObject
+        assertEquals("ephemeral", system["cache_control"]!!.jsonObject["type"]!!.jsonPrimitive.content)
+        val messages = body["messages"]!!.jsonArray
+        val lastContent = messages.last().jsonObject["content"]!!.jsonArray
+        assertEquals(null, lastContent.first().jsonObject["cache_control"])
+        assertEquals("ephemeral", lastContent.last().jsonObject["cache_control"]!!.jsonObject["type"]!!.jsonPrimitive.content)
+        assertEquals(null, messages.first().jsonObject["content"]!!.jsonArray.single().jsonObject["cache_control"])
     }
 }

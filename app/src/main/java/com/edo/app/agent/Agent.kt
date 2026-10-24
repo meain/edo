@@ -171,7 +171,7 @@ class Agent(
                             }
                         }
                     }
-                }
+                }.nonEmpty(acc.name)
                 emit(AgentEvent.ToolCallResult(id, result))
                 resultBlocks.add(Block.ToolResult(id, result.content, result.isError))
             }

@@ -26,7 +26,9 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.Archive
 import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.Unarchive
 import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material3.AlertDialog
@@ -97,6 +99,8 @@ fun ProjectsScreen(
     var confirmDelete by remember { mutableStateOf<ProjectEntity?>(null) }
     var editingId by rememberSaveable { mutableStateOf<Long?>(if (directEdit) editProjectId else null) }
     val editing = projects.firstOrNull { it.id == editingId }
+    val (archived, live) = remember(projects) { projects.partition { it.archivedAt != null } }
+    var showArchived by rememberSaveable { mutableStateOf(false) }
     val closeEdit = { editingId = null; if (directEdit) onBack() }
     val closeDelete = { confirmDelete = null; if (directEdit) onBack() }
 
@@ -148,7 +152,7 @@ fun ProjectsScreen(
                                 Text("New")
                             }
                         }
-                        if (projects.isEmpty()) {
+                        if (live.isEmpty() && archived.isEmpty()) {
                             Text(
                                 "No projects yet. Tap New to create one.",
                                 style = MaterialTheme.typography.bodyMedium,
@@ -159,7 +163,7 @@ fun ProjectsScreen(
                             LazyColumn(
                                 contentPadding = androidx.compose.foundation.layout.PaddingValues(bottom = 8.dp),
                             ) {
-                                items(projects, key = { it.id }) { project ->
+                                items(live, key = { it.id }) { project ->
                                     ProjectRow(
                                         project = project,
                                         isActive = project.id == activeId,
@@ -169,6 +173,30 @@ fun ProjectsScreen(
                                         },
                                         onEdit = { editingId = project.id },
                                     )
+                                }
+                                if (archived.isNotEmpty()) {
+                                    item(key = "archived-header") {
+                                        TextButton(
+                                            onClick = { showArchived = !showArchived },
+                                            modifier = Modifier.padding(horizontal = 4.dp),
+                                        ) {
+                                            Text(
+                                                (if (showArchived) "▾ " else "▸ ") + "Archived (${archived.size})",
+                                                style = MaterialTheme.typography.labelLarge,
+                                            )
+                                        }
+                                    }
+                                    if (showArchived) {
+                                        items(archived, key = { it.id }) { project ->
+                                            ArchivedRow(
+                                                project = project,
+                                                onUnarchive = {
+                                                    scope.launch { setArchived(container, project, false) }
+                                                },
+                                                onEdit = { editingId = project.id },
+                                            )
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -241,6 +269,65 @@ fun ProjectsScreen(
                     confirmDelete = proj
                 },
             )
+        }
+    }
+}
+
+/** Archive or restore a project. Archiving moves the active selection off it; restoring re-syncs its schedules. */
+private suspend fun setArchived(container: AppContainer, project: ProjectEntity, archive: Boolean) {
+    val dao = container.db.projects()
+    dao.update(project.copy(archivedAt = if (archive) System.currentTimeMillis() else null))
+    if (archive) {
+        if (container.activeProjectId.value == project.id) {
+            val next = dao.observeAll().first().firstOrNull { it.id != project.id && it.archivedAt == null }
+            container.setActiveProject(next?.id ?: -1L)
+        }
+        container.scheduler.rearm()
+    } else {
+        // Runs missed while archived are skipped, not replayed.
+        container.scheduler.resync()
+    }
+}
+
+@Composable
+private fun ArchivedRow(
+    project: ProjectEntity,
+    onUnarchive: () -> Unit,
+    onEdit: () -> Unit,
+) {
+    Surface(
+        color = MaterialTheme.colorScheme.surface,
+        modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 1.dp),
+        shape = MaterialTheme.shapes.small,
+    ) {
+        Row(
+            modifier = Modifier.padding(start = 12.dp, end = 2.dp, top = 2.dp, bottom = 2.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Icon(
+                Icons.Filled.Folder,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.outline,
+                modifier = Modifier.size(18.dp),
+            )
+            Spacer(Modifier.width(10.dp))
+            Text(
+                text = project.name,
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f),
+            )
+            TextButton(onClick = onUnarchive) { Text("Unarchive") }
+            IconButton(onClick = onEdit, modifier = Modifier.size(36.dp)) {
+                Icon(
+                    Icons.Filled.Settings,
+                    contentDescription = "Edit project",
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.size(18.dp),
+                )
+            }
         }
     }
 }
@@ -515,6 +602,9 @@ private fun EditProjectSheet(
     var maxTurnsText by rememberSaveable(project.id) {
         mutableStateOf((project.maxTurnsOverride ?: global.maxTurns).toString())
     }
+    var costCapText by rememberSaveable(project.id) {
+        mutableStateOf(project.maxRunCostUsd?.let { "%.2f".format(it) } ?: "")
+    }
 
     var folderError by remember { mutableStateOf<String?>(null) }
     val picked by container.pickedFolder.collectAsState()
@@ -603,6 +693,18 @@ private fun EditProjectSheet(
             androidx.compose.material3.Switch(checked = luaNetwork, onCheckedChange = { luaNetwork = it })
         }
         Spacer(Modifier.height(8.dp))
+        OutlinedTextField(
+            value = costCapText,
+            onValueChange = { v -> costCapText = v.filter { it.isDigit() || it == '.' }.take(7) },
+            label = { Text("Cost cap per run (USD)") },
+            supportingText = { Text("Stops a run once it has spent this much. Empty means no cap.") },
+            modifier = Modifier.fillMaxWidth(),
+            singleLine = true,
+            keyboardOptions = androidx.compose.foundation.text.KeyboardOptions(
+                keyboardType = androidx.compose.ui.text.input.KeyboardType.Decimal,
+            ),
+        )
+        Spacer(Modifier.height(8.dp))
         Row(
             modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
@@ -671,6 +773,7 @@ private fun EditProjectSheet(
                                 yoloMode = yoloMode,
                                 luaNetwork = luaNetwork,
                                 workspaceUri = workspaceUri,
+                                maxRunCostUsd = costCapText.toDoubleOrNull()?.takeIf { it > 0 },
                                 profileOverride = if (overrideOn) profileId else null,
                                 maxTurnsOverride = if (overrideOn) maxTurnsText.toIntOrNull()?.takeIf { it > 0 } else null,
                             )
@@ -684,6 +787,24 @@ private fun EditProjectSheet(
         Spacer(Modifier.height(12.dp))
         androidx.compose.material3.HorizontalDivider()
         Spacer(Modifier.height(12.dp))
+        OutlinedButton(
+            onClick = {
+                scope.launch {
+                    setArchived(container, project, project.archivedAt == null)
+                    onDone()
+                }
+            },
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Icon(
+                if (project.archivedAt == null) Icons.Filled.Archive else Icons.Filled.Unarchive,
+                contentDescription = null,
+                modifier = Modifier.size(18.dp),
+            )
+            Spacer(Modifier.width(8.dp))
+            Text(if (project.archivedAt == null) "Archive project" else "Unarchive project")
+        }
+        Spacer(Modifier.height(8.dp))
         OutlinedButton(
             onClick = onDeleteRequest,
             modifier = Modifier.fillMaxWidth(),

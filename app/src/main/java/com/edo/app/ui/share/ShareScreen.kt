@@ -57,7 +57,8 @@ fun ShareScreen(
     onDone: () -> Unit,
 ) {
     val share by container.pendingShare.collectAsState()
-    val projects by container.db.projects().observeAll().collectAsState(initial = emptyList())
+    val allProjects by container.db.projects().observeAll().collectAsState(initial = emptyList())
+    val projects = remember(allProjects) { allProjects.filter { it.archivedAt == null } }
     val activeProjectId by container.activeProjectId.collectAsState()
 
     // Default to the project the user was last in, else the first one.

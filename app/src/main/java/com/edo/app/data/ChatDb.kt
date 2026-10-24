@@ -34,6 +34,10 @@ data class ProjectEntity(
      * needed.
      */
     @ColumnInfo(name = "lua_enabled", defaultValue = "0") val luaNetwork: Boolean = false,
+    /** Stops a run once its own spend (USD, provider-reported or priced) reaches this; null means no cap. */
+    @ColumnInfo(name = "max_run_cost") val maxRunCostUsd: Double? = null,
+    /** Set when the project is archived: hidden from pickers, its schedules paused. Null means active. */
+    @ColumnInfo(name = "archived_at") val archivedAt: Long? = null,
     @ColumnInfo(name = "created_at") val createdAt: Long = System.currentTimeMillis(),
 )
 
@@ -112,6 +116,10 @@ interface CompactionDao {
 
     @Query("DELETE FROM compactions WHERE thread_id = :threadId OR new_thread_id = :threadId")
     suspend fun deleteForThread(threadId: Long)
+
+    /** Drops the compaction points of [threadId] that sat after [messageId], when the chat is rewound to before it. */
+    @Query("DELETE FROM compactions WHERE thread_id = :threadId AND after_message_id >= :messageId")
+    suspend fun deleteFrom(threadId: Long, messageId: Long)
 }
 
 @Dao
@@ -217,6 +225,10 @@ interface MessageDao {
     @Query("DELETE FROM messages WHERE thread_id = :threadId")
     suspend fun clearThread(threadId: Long)
 
+    /** Removes [messageId] and every later message of the chat. */
+    @Query("DELETE FROM messages WHERE thread_id = :threadId AND id >= :messageId")
+    suspend fun deleteFrom(threadId: Long, messageId: Long)
+
     @Query("DELETE FROM messages WHERE thread_id IN (SELECT id FROM threads WHERE project_id = :projectId)")
     suspend fun clearProject(projectId: Long)
 }
@@ -266,10 +278,10 @@ interface ScheduleDao {
     @Query("SELECT * FROM schedules WHERE id = :id")
     suspend fun getById(id: Long): ScheduleEntity?
 
-    @Query("SELECT * FROM schedules WHERE enabled = 1 AND next_run_at > 0 AND next_run_at <= :now")
+    @Query("SELECT * FROM schedules WHERE enabled = 1 AND next_run_at > 0 AND next_run_at <= :now AND project_id NOT IN (SELECT id FROM projects WHERE archived_at IS NOT NULL)")
     suspend fun listDue(now: Long): List<ScheduleEntity>
 
-    @Query("SELECT MIN(next_run_at) FROM schedules WHERE enabled = 1 AND next_run_at > 0")
+    @Query("SELECT MIN(next_run_at) FROM schedules WHERE enabled = 1 AND next_run_at > 0 AND project_id NOT IN (SELECT id FROM projects WHERE archived_at IS NOT NULL)")
     suspend fun earliestNextRun(): Long?
 
     @Insert
@@ -383,7 +395,7 @@ interface ScheduleRunDao {
         ProjectEntity::class, ThreadEntity::class, MessageEntity::class, ScheduleEntity::class,
         ScheduleRunEntity::class, UsageEventEntity::class, CompactionEntity::class,
     ],
-    version = 18,
+    version = 20,
     exportSchema = false,
 )
 abstract class ChatDatabase : RoomDatabase() {
@@ -601,13 +613,27 @@ abstract class ChatDatabase : RoomDatabase() {
             }
         }
 
+        /** v18 → v19: per-project cap on a single run's spend. */
+        private val MIGRATION_18_19 = object : Migration(18, 19) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE projects ADD COLUMN max_run_cost REAL")
+            }
+        }
+
+        /** v19 → v20: projects can be archived. */
+        private val MIGRATION_19_20 = object : Migration(19, 20) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE projects ADD COLUMN archived_at INTEGER")
+            }
+        }
+
         fun get(context: Context): ChatDatabase = instance ?: synchronized(this) {
             instance ?: Room.databaseBuilder(
                 context.applicationContext,
                 ChatDatabase::class.java,
                 "edo-chat.db",
             )
-                .addMigrations(MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6, MIGRATION_6_7, MIGRATION_7_8, MIGRATION_8_9, MIGRATION_9_10, MIGRATION_10_11, MIGRATION_11_12, MIGRATION_12_13, MIGRATION_13_14, MIGRATION_14_15, MIGRATION_15_16, MIGRATION_16_17, MIGRATION_17_18)
+                .addMigrations(MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6, MIGRATION_6_7, MIGRATION_7_8, MIGRATION_8_9, MIGRATION_9_10, MIGRATION_10_11, MIGRATION_11_12, MIGRATION_12_13, MIGRATION_13_14, MIGRATION_14_15, MIGRATION_15_16, MIGRATION_16_17, MIGRATION_17_18, MIGRATION_18_19, MIGRATION_19_20)
                 .fallbackToDestructiveMigration()
                 .build()
                 .also { instance = it }

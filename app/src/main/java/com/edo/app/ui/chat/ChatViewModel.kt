@@ -151,6 +151,12 @@ class ChatViewModel(app: Application, private val container: AppContainer) : And
     /** Re-run the agent against the current conversation (after all auto-retries exhausted). */
     fun retryAgent() = active?.retry()
 
+    /** Replace a user message and re-run the chat from there; later messages are dropped. */
+    fun editMessage(messageId: Long, text: String) = active?.editMessage(messageId, text)
+
+    /** Throw away the last reply and ask again. */
+    fun regenerate() = active?.regenerate()
+
     fun sendUserMessage(text: String, images: List<Pair<String, String>> = emptyList()) {
         active?.send(text, images)
     }

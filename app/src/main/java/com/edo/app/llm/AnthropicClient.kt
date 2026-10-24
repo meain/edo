@@ -110,11 +110,35 @@ class AnthropicClient(
                 put("model", model)
                 put("max_tokens", maxTokens)
                 put("stream", true)
-                if (!system.isNullOrBlank()) put("system", system)
-                put("messages", buildMessagesArray(conversation))
+                // Prompt caching: the prefix (tools, system, then history) is cached up to each
+                // breakpoint. Marking the system prompt and the last message block means an agent
+                // loop, which resends the whole chat each turn, pays full price only for the new tail.
+                if (!system.isNullOrBlank()) {
+                    put("system", buildJsonArray {
+                        addJsonObject {
+                            put("type", "text")
+                            put("text", system)
+                            put("cache_control", cacheControl())
+                        }
+                    })
+                }
+                put("messages", markLastBlockCached(buildMessagesArray(conversation)))
                 if (tools.isNotEmpty()) put("tools", buildToolsArray(tools))
             }
             return obj.toString()
+        }
+
+        private fun cacheControl() = buildJsonObject { put("type", "ephemeral") }
+
+        /** Adds a cache breakpoint to the last content block of the last message. */
+        private fun markLastBlockCached(messages: JsonArray): JsonArray {
+            val lastMsg = messages.lastOrNull()?.jsonObject ?: return messages
+            val content = lastMsg["content"] as? JsonArray ?: return messages
+            val lastBlock = content.lastOrNull()?.jsonObject ?: return messages
+            val marked = JsonObject(lastBlock + ("cache_control" to cacheControl()))
+            val newContent = JsonArray(content.dropLast(1) + marked)
+            val newMsg = JsonObject(lastMsg + ("content" to newContent))
+            return JsonArray(messages.dropLast(1) + newMsg)
         }
 
         internal fun buildMessagesArray(conversation: List<ConvMessage>): JsonArray {

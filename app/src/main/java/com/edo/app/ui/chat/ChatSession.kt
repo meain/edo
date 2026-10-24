@@ -157,6 +157,56 @@ class ChatSession internal constructor(
         job = launchTracked { runAgent() }
     }
 
+    /**
+     * Cut the chat back to just before the message [messageId]: it and everything after it are
+     * dropped from the conversation, the screen and the database. False if the message isn't here.
+     */
+    private suspend fun rewindBefore(messageId: Long): Boolean {
+        val index = _state.value.messages.indexOfFirst { it.id == messageId }
+        if (index < 0 || index > conversation.size) return false
+        container.db.messages().deleteFrom(threadId, messageId)
+        container.db.compactions().deleteFrom(threadId, messageId)
+        while (conversation.size > index) conversation.removeAt(conversation.size - 1)
+        persistedCount = index
+        _state.update {
+            it.copy(
+                messages = it.messages.take(index), streamingText = "", pendingToolCalls = emptyMap(),
+                error = null, canRetry = false, scrollVersion = it.scrollVersion + 1,
+            )
+        }
+        return true
+    }
+
+    /** Replace the user message [messageId] with [text] (keeping its images and files) and re-run from there. */
+    fun editMessage(messageId: Long, text: String) {
+        if (_state.value.running || threadId <= 0) return
+        val original = _state.value.messages.firstOrNull { it.id == messageId && it.role == Role.User } ?: return
+        val images = original.blocks.filterIsInstance<Block.Image>().map { it.mediaType to it.base64 }
+        val files = splitAttachedFiles(original.blocks.filterIsInstance<Block.Text>().joinToString("\n") { it.text }).first
+        val full = files.joinToString("") { attachedFileBlock(it.name, it.content) } + text.trim()
+        job = launchTracked {
+            if (!rewindBefore(messageId)) return@launchTracked
+            if (!deliverUserMessage(QueuedMessage(full, images))) return@launchTracked
+            container.db.threads().touch(threadId)
+            runAgent()
+            drainQueue()
+        }
+    }
+
+    /** Drop everything after the last user message (the assistant's reply and its tool calls) and ask again. */
+    fun regenerate() {
+        if (_state.value.running || threadId <= 0) return
+        val msgs = _state.value.messages
+        val lastUser = msgs.indexOfLast { m -> m.role == Role.User && m.blocks.none { it is Block.ToolResult } }
+        if (lastUser < 0 || lastUser == msgs.lastIndex) return
+        val firstDropped = msgs[lastUser + 1].id
+        job = launchTracked {
+            if (!rewindBefore(firstDropped)) return@launchTracked
+            runAgent()
+            drainQueue()
+        }
+    }
+
     fun send(text: String, images: List<Pair<String, String>> = emptyList()) {
         if (text.isBlank() && images.isEmpty()) return
         job?.cancel()
@@ -415,6 +465,8 @@ class ChatSession internal constructor(
         }
         runProvider = settings.provider
         runModel = settings.model
+        runCost = 0.0
+        runCostCap = project.maxRunCostUsd?.takeIf { it > 0 }
         val ws = workspaceFor(project)
         val askUser: suspend (String, List<String>) -> String? = ask@{ question, options ->
             if (unattended) return@ask "No user is available (scheduled run). Make your best judgment and continue."
@@ -468,7 +520,12 @@ class ChatSession internal constructor(
         try {
             Agent(llm, tools, gate, systemPrompt = systemPrompt, maxTurns = settings.maxTurns).run(conversation).collect { ev -> handle(ev) }
         } catch (t: Throwable) {
-            if (t !is CancellationException) {
+            if (t is CostCapReached) {
+                // Keep what the run produced; the cut-off may have left a tool call unanswered, which
+                // withToolResultsRepaired patches on the next request.
+                persistNewMessages()
+                _state.update { it.copy(error = t.message) }
+            } else if (t !is CancellationException) {
                 _state.update { it.copy(error = t.message ?: "Unknown error") }
             } else cancelled = true
         } finally {
@@ -535,7 +592,16 @@ class ChatSession internal constructor(
                     it.copy(pendingToolCalls = it.pendingToolCalls + (ev.id to cur.copy(result = ev.result.content, isError = ev.result.isError)))
                 }
 
-            is AgentEvent.UsageReport -> recordUsage(ev.usage)
+            is AgentEvent.UsageReport -> {
+                recordUsage(ev.usage)
+                val cap = runCostCap
+                if (cap != null && runCost >= cap) {
+                    throw CostCapReached(
+                        "Stopped: this run reached the project's cost cap (${"$%.2f".format(cap)}). " +
+                            "Retry to continue, or raise the cap in the project settings."
+                    )
+                }
+            }
 
             is AgentEvent.TurnDone -> persistNewMessages()
 
@@ -555,6 +621,10 @@ class ChatSession internal constructor(
     private var runProvider = Provider.Anthropic
     private var runModel = ""
 
+    /** Spend of the current run so far, and the project's cap on it (null = none). Unpriced turns add nothing. */
+    private var runCost = 0.0
+    private var runCostCap: Double? = null
+
     /**
      * Adds one response's tokens to the thread's totals. The cost is whatever the provider
      * reported, else the model's LiteLLM price; with neither the turn counts as partial.
@@ -562,6 +632,7 @@ class ChatSession internal constructor(
     private suspend fun recordUsage(u: TokenUsage) {
         if (threadId <= 0) return
         val cost = u.costUsd ?: container.priceBook.price(runProvider, runModel)?.cost(u)
+        runCost += cost ?: 0.0
         val input = u.inputTokens + u.cacheReadTokens + u.cacheWriteTokens
         container.db.threads().addUsage(threadId, input, u.outputTokens, cost ?: 0.0, cost == null)
         container.db.usageEvents().insert(
@@ -589,6 +660,8 @@ class ChatSession internal constructor(
         _state.update { it.copy(messages = uiMsgs, streamingText = "", pendingToolCalls = emptyMap(), scrollVersion = it.scrollVersion + 1) }
     }
 }
+
+private class CostCapReached(message: String) : RuntimeException(message)
 
 private const val UNATTENDED_NOTE = "\n\n# Scheduled run\n\n" +
     "This is an unattended, scheduled run. Nobody can answer questions or approve actions, so " +

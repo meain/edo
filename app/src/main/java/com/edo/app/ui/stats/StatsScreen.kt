@@ -96,9 +96,9 @@ fun StatsScreen(container: AppContainer, onBack: () -> Unit, onOpenChat: () -> U
     var period by remember { mutableStateOf(Period.Day) }
     val now = System.currentTimeMillis()
     var groupBy by remember { mutableStateOf(GroupBy.Project) }
-    var metric by remember { mutableStateOf(Metric.Spend) }
+    var metric by remember { mutableStateOf(Metric.Messages) }
     var showAll by remember { mutableStateOf<Pair<String, List<Pair<String, UsageTotals>>>?>(null) }
-    val projectNames = remember(projects) { projects.associate { it.id to it.name } }
+    val projectNames = remember(projects) { projects.associate { it.id to if (it.archivedAt != null) "${it.name} (archived)" else it.name } }
     fun projectName(id: Long) = projectNames[id] ?: "Deleted project"
     // Rows from before model/provider logging have blank values; they are left out of those views.
     val chart = remember(metric, events, messageStats.stamps, period, groupBy, projectNames) {
@@ -318,7 +318,7 @@ private fun compute(
     fun sum(list: List<ThreadEntity>) = list.fold(UsageTotals()) { acc, t -> acc + t.usage() }
     val perProject = projects.map { p ->
         val own = threads.filter { it.projectId == p.id }
-        Triple(p.name, own.size, sum(own))
+        Triple(if (p.archivedAt != null) "${p.name} (archived)" else p.name, own.size, sum(own))
     }.sortedByDescending { it.third.costUsd }
 
     fun total(list: List<UsageEventEntity>) = list.fold(UsageTotals()) { acc, e ->

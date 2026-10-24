@@ -5,7 +5,7 @@ Claude-Code-style agent app for Android. Kotlin + Jetpack Compose, Material 3 wi
 ## Architecture
 
 - `app/src/main/java/com/edo/app/`
-  - `data/` — Room DB (`ProjectEntity`, `ThreadEntity`, `MessageEntity`, `ScheduleEntity`, `ScheduleRunEntity`, `UsageEventEntity`; currently v18), encrypted prefs (`Settings.kt`) for provider/key/model/OpenRouter options/active IDs
+  - `data/` — Room DB (`ProjectEntity`, `ThreadEntity`, `MessageEntity`, `ScheduleEntity`, `ScheduleRunEntity`, `UsageEventEntity`; currently v20), encrypted prefs (`Settings.kt`) for provider/key/model/OpenRouter options/active IDs
   - `llm/` — `AnthropicClient`, `OpenAIClient` (also used for OpenRouter, with `OpenRouterOptions.requestExtras`), `fetchModelIds` for model autocomplete, shared `LlmClient` + streaming `LlmEvent` types
   - `agent/` — `Agent` loop, `ApprovalGate`, tools, `SafWorkspace` / `FileWorkspace` / `InMemoryWorkspace`
   - `schedule/` — `ScheduleManager` (save/run/re-arm), `Recurrence` (next-run maths), `ScheduleReceiver` (alarm + boot/time broadcasts), `ScheduleNotifier`
@@ -20,6 +20,8 @@ Claude-Code-style agent app for Android. Kotlin + Jetpack Compose, Material 3 wi
   - `ui/settings/` — provider/key/model with autocomplete, saved profiles (long-press and drag to reorder), optional weak model for side tasks like chat titles (`AppSettings.forSideTasks`), OpenRouter routing options
   - `ui/OpenExternal.kt` — hands files to other apps via `FileProvider` (copies `file://` and in-memory text into `cacheDir/open/`)
 - `MainActivity.kt` — single activity, edge-to-edge, NavHost with `chat` (hosts the swipe panels), `projects` (dialog; `projects?edit=<id>` shows only that project's settings sheet, used by the chat overflow menu's "Settings"), `schedules`, `settings` (global), `stats`, `share`
+
+Projects can be archived (`ProjectEntity.archivedAt`, v20), from the edit sheet next to Delete. Archived projects leave the project switcher and the share target and sit in a collapsed "Archived (n)" group at the bottom of the projects list with an Unarchive button. Chats, files and the folder grant are kept, and the overlap check still counts the folder. Their schedules don't run (`ScheduleDao.listDue` / `earliestNextRun` skip them); unarchiving calls `ScheduleManager.resync()` so runs missed meanwhile are skipped, not replayed. Stats still count them, with an "(archived)" suffix. Archiving the active project switches to the next unarchived one.
 
 Threads are scoped to projects, messages to threads. `AppSettings.activeProjectId`/`activeThreadId` persist the current selection; switching projects clears the active thread.
 
@@ -58,6 +60,9 @@ Threads are scoped to projects, messages to threads. `AppSettings.activeProjectI
 - Cost is the provider-reported figure, else `PriceBook` (LiteLLM `model_prices_and_context_window.json`, cached in `filesDir`, refreshed weekly). A model with no price adds tokens but no cost and sets `costPartial`, shown as `$0.04+`.
 - `ScheduleRunEntity` (`schedule_runs`) gets one row per run, including skipped and failed ones, copying the thread totals; the newest 30 per schedule are kept, while `ScheduleEntity.total*` holds lifetime totals (bumped by `ScheduleDao.addUsage`, preserved by `ScheduleManager.save`) and shows as "All runs" on the row and in the history dialog. The history icon on a schedule row lists them and opens the run's chat.
 
+- Anthropic requests use prompt caching: `cache_control: ephemeral` on the system prompt and on the last block of the last message, so each agent turn only pays full price for the new tail. Cache read/write tokens come back in `TokenUsage` and are priced by `PriceBook`.
+- Cost cap: `ProjectEntity.maxRunCostUsd` (v19, `max_run_cost`, edit sheet "Cost cap per run") stops a run once `ChatSession.runCost` (reset in each `runAgent`) reaches it. It stops after the response that crosses the cap, shows an error banner, and Retry continues with a fresh budget. Unpriced turns count as zero, so a model with no price is never capped.
+
 ## Stats
 
 - `StatsScreen` shows all-time / 7-day / 30-day totals (from `ThreadEntity` totals, windowed by a chat's last activity, so deleting a chat removes its usage), spend and messages over time (Day = 14 days, Month = 12, Year = 5; Total / by project / by model, top 5 series plus "Other"), cost by model and project, the five most expensive chats (tap opens the chat), tool-call counts and scheduled-run outcomes.
@@ -72,6 +77,12 @@ Threads are scoped to projects, messages to threads. `AppSettings.activeProjectI
 - A chat can be compacted at several points, so each compaction is a `compactions` row (v18: `thread_id`, `after_message_id`, `new_thread_id`). `ChatScreen` shows it as an inline "Chat compacted here. Continue in the new chat." line right after that message, so messages sent later appear below it. The new thread's `compacted_from_id` (v18) drives the "Continued from … Open the original" line at the very top of the new chat. `ThreadEntity.compacted_into_id` (v17) is superseded and unused; it stays only so existing databases match the schema.
 - "Open the original" lands on the compaction point rather than the end: the link sets `AppContainer.chatScrollTarget` (thread id + list item key `compacted-<id>`), and `ChatScreen` consumes it once that thread's messages are loaded, turning off tail-following and scrolling to the item. Use the same target for any future link into the middle of a chat.
 - Both are UI-only and never put in the conversation, so the model can't see the links; keep it that way. Deleting a chat deletes its `compactions` rows (`CompactionDao.deleteForThread`).
+
+## Editing, regenerating and sharing a chat
+
+- The pencil on a user message (hidden while a run is going) opens an edit dialog. "Resend" calls `ChatSession.editMessage`: `rewindBefore` deletes that message and everything after it (conversation, screen, `messages` rows, and `compactions` points at or after it), then sends the new text with the message's images and attached files and runs the agent. Conversation and `state.messages` stay index-aligned, which `rewindBefore` relies on.
+- "Regenerate last reply" (overflow menu, enabled when the last message is the assistant's) rewinds to just after the last real user message (one that isn't tool results) and runs again.
+- "Share chat" (overflow menu) builds Markdown with `chatMarkdown` (tool args/results cut short, attached files and images named only) and hands it to the share sheet as a `.md` under `cache/open/`.
 
 ## Tool call details
 
@@ -142,4 +153,4 @@ Each project's agent must only reach its own folder. The OS boundary is the per-
 - A file sent with a message is inlined as an `<attached_file>` block (`AttachedFiles.kt`); there is no file on disk, so opening it externally writes the text to the cache first.
 - Anything handed to another app through `FileProvider` must live under a directory declared in `res/xml/file_paths.xml` (`captures/`, `open/`), or `getUriForFile` throws.
 - OpenRouter extras are plain request-body fields (`provider.only/ignore/sort/...`, `models`, `reasoning`) merged over the normal body; the user's raw JSON wins. The field names were written from memory, not checked against OpenRouter's current docs.
-- Room uses explicit migrations (3→4 … 17→18) but still `fallbackToDestructiveMigration`, so a missing migration silently wipes data — add one for every schema bump.
+- Room uses explicit migrations (3→4 … 19→20) but still `fallbackToDestructiveMigration`, so a missing migration silently wipes data — add one for every schema bump.

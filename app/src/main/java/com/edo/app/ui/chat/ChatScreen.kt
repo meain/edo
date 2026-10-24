@@ -81,6 +81,7 @@ import androidx.compose.material.icons.filled.Language
 import androidx.compose.material.icons.filled.Menu
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.PhotoCamera
+import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Save
 import androidx.compose.material.icons.filled.Schedule
 import androidx.compose.material.icons.filled.Search
@@ -246,6 +247,7 @@ fun ChatScreen(
     var pendingTextFiles by remember { mutableStateOf<List<Pair<String, String>>>(emptyList()) }
     val expandedToolIds = remember { mutableStateMapOf<String, Boolean>() }
     var viewingImage by remember { mutableStateOf<android.graphics.Bitmap?>(null) }
+    var editing by remember { mutableStateOf<UiMessage?>(null) }
     // Held here, not in the tool card: cards leave the list when a group folds or a tool finishes,
     // and a dialog owned by one would vanish with it.
     var toolDetails by remember { mutableStateOf<ToolDetailsRequest?>(null) }
@@ -581,6 +583,22 @@ fun ChatScreen(
                                 onClick = { menuOpen = false; vm.compactChat() },
                             )
                             DropdownMenuItem(
+                                text = { Text("Regenerate last reply") },
+                                leadingIcon = { Icon(Icons.Filled.Refresh, contentDescription = null) },
+                                enabled = !state.running && state.messages.lastOrNull()?.role == Role.Assistant,
+                                onClick = { menuOpen = false; vm.regenerate() },
+                            )
+                            DropdownMenuItem(
+                                text = { Text("Share chat") },
+                                leadingIcon = { Icon(Icons.Filled.Share, contentDescription = null) },
+                                enabled = state.messages.isNotEmpty(),
+                                onClick = {
+                                    menuOpen = false
+                                    val title = state.currentThread?.title.orEmpty()
+                                    shareMarkdown(context, title, chatMarkdown(title, state.messages))
+                                },
+                            )
+                            DropdownMenuItem(
                                 text = { Text("Settings") },
                                 leadingIcon = { Icon(Icons.Filled.Settings, contentDescription = null) },
                                 onClick = { menuOpen = false; onOpenProjectSettings(state.currentProject!!.id) },
@@ -664,7 +682,11 @@ fun ChatScreen(
                         itemsIndexed(chatItems, key = { _, item -> item.key }) { index, item ->
                             when (item) {
                                 is ChatItem.Msg ->
-                                    MessageBubble(item.msg, expandedToolIds, workspace = workspace) { viewingImage = it }
+                                    MessageBubble(
+                                        item.msg, expandedToolIds,
+                                        onEdit = if (state.running) null else { m -> editing = m },
+                                        workspace = workspace,
+                                    ) { viewingImage = it }
                                 is ChatItem.Compacted -> CompactionNote("Chat compacted here. ", "Continue in the new chat") {
                                     openChat(item.compaction.newThreadId, null)
                                 }
@@ -1158,6 +1180,40 @@ fun ChatScreen(
         ToolDetailsDialog(d.name, d.argsJson, d.result, d.isError, onDismiss = { toolDetails = null })
     }
 
+    editing?.let { msg ->
+        val original = remember(msg.id) {
+            splitAttachedFiles(msg.blocks.filterIsInstance<Block.Text>().joinToString("\n") { it.text }).second
+        }
+        var draft by remember(msg.id) { mutableStateOf(original) }
+        androidx.compose.material3.AlertDialog(
+            onDismissRequest = { editing = null },
+            title = { Text("Edit message") },
+            text = {
+                Column {
+                    Text(
+                        "Replaces this message and everything after it, then runs again.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    Spacer(Modifier.height(8.dp))
+                    androidx.compose.material3.OutlinedTextField(
+                        value = draft,
+                        onValueChange = { draft = it },
+                        modifier = Modifier.fillMaxWidth(),
+                        maxLines = 8,
+                    )
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    enabled = draft.isNotBlank(),
+                    onClick = { vm.editMessage(msg.id, draft); editing = null },
+                ) { Text("Resend") }
+            },
+            dismissButton = { TextButton(onClick = { editing = null }) { Text("Cancel") } },
+        )
+    }
+
     viewingImage?.let { bmp ->
         Dialog(
             onDismissRequest = { viewingImage = null },
@@ -1328,6 +1384,7 @@ private fun NoProjectPlaceholder(onOpenProjects: () -> Unit) {
 private fun MessageBubble(
     msg: UiMessage,
     expandedIds: MutableMap<String, Boolean>,
+    onEdit: ((UiMessage) -> Unit)? = null,
     workspace: Workspace? = null,
     onImageClick: (android.graphics.Bitmap) -> Unit = {},
 ) {
@@ -1396,7 +1453,10 @@ private fun MessageBubble(
                     }
                     if (text.isNotEmpty()) {
                         Row(verticalAlignment = Alignment.CenterVertically) {
-                            MessageActions(text = text, key = "user-${msg.id}", vertical = true)
+                            MessageActions(
+                                text = text, key = "user-${msg.id}", vertical = true,
+                                onEdit = onEdit?.let { edit -> { edit(msg) } },
+                            )
                             Surface(
                                 color = MaterialTheme.colorScheme.secondaryContainer,
                                 contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
@@ -1438,7 +1498,7 @@ private fun MessageBubble(
 
 /** Copy-whole-message and read-aloud buttons shown beside a message. */
 @Composable
-private fun MessageActions(text: String, key: String, vertical: Boolean = false) {
+private fun MessageActions(text: String, key: String, vertical: Boolean = false, onEdit: (() -> Unit)? = null) {
     val clipboard = LocalClipboardManager.current
     val context = LocalContext.current
     val speaker = (context.applicationContext as EdoApp).container.speaker
@@ -1454,6 +1514,11 @@ private fun MessageActions(text: String, key: String, vertical: Boolean = false)
             modifier = Modifier.size(32.dp),
         ) {
             Icon(Icons.Filled.ContentCopy, contentDescription = "Copy message", tint = tint, modifier = Modifier.size(16.dp))
+        }
+        if (onEdit != null) {
+            IconButton(onClick = onEdit, modifier = Modifier.size(32.dp)) {
+                Icon(Icons.Filled.Edit, contentDescription = "Edit message", tint = tint, modifier = Modifier.size(16.dp))
+            }
         }
         IconButton(onClick = { speaker.toggle(key, text) }, modifier = Modifier.size(32.dp)) {
             Icon(

@@ -268,7 +268,7 @@ fun ThreadsScreen(
             title = { Text("Switch project") },
             text = {
                 LazyColumn {
-                    items(allProjects) { p ->
+                    items(allProjects.filter { it.archivedAt == null }) { p ->
                         Text(
                             p.name,
                             style = MaterialTheme.typography.bodyLarge,
