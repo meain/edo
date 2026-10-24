@@ -350,7 +350,7 @@ fun FilesScreen(container: AppContainer, onBack: () -> Unit) {
                 val img = viewingImage
                 val shown = if (entriesPath == currentPath) sorted else emptyList()
                 when {
-                    v != null -> FileView(path = v.first, content = v.second)
+                    v != null -> FileView(path = v.first, content = v.second, workspace = ws)
                     img != null && ws != null -> ImageView(ws = ws, path = img)
                     ws == null -> EmptyState("No project selected. Pick a project first.")
                     shown.isEmpty() && !loading ->
@@ -715,7 +715,7 @@ private fun openWith(context: android.content.Context, ws: Workspace, path: Stri
 }
 
 @Composable
-private fun FileView(path: String, content: String) {
+private fun FileView(path: String, content: String, workspace: Workspace? = null) {
     val isMarkdown = path.endsWith(".md", ignoreCase = true) ||
         path.endsWith(".markdown", ignoreCase = true)
     val isCsv = path.endsWith(".csv", ignoreCase = true)
@@ -740,7 +740,7 @@ private fun FileView(path: String, content: String) {
                     .verticalScroll(vScroll)
                     .padding(horizontal = 14.dp, vertical = 12.dp),
             ) {
-                MarkdownText(text = content)
+                MarkdownText(text = content, workspace = workspace, basePath = path.substringBeforeLast('/', ""))
             }
         } else if (isCsv) {
             CsvView(content = content)

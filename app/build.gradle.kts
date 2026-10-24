@@ -93,6 +93,8 @@ dependencies {
     implementation(libs.luaj.jse)
     implementation(libs.jsoup)
     implementation(libs.readability4j)
+    implementation(libs.coil.compose)
+    implementation(libs.coil.gif)
     implementation(libs.androidx.security.crypto)
     implementation(libs.androidx.documentfile)
 

@@ -22,6 +22,10 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import coil.ImageLoader
+import coil.decode.GifDecoder
+import coil.decode.ImageDecoderDecoder
+import android.os.Build
 
 class AppContainer(private val app: Application) {
     val settings: SettingsStore = EncryptedSettingsStore(app)
@@ -140,6 +144,9 @@ class EdoApp : Application() {
     override fun onCreate() {
         super.onCreate()
         container = AppContainer(this)
+        coil.Coil.setImageLoader(ImageLoader.Builder(this).components {
+            if (Build.VERSION.SDK_INT >= 28) add(ImageDecoderDecoder.Factory()) else add(GifDecoder.Factory())
+        }.build())
         registerActivityLifecycleCallbacks(object : ActivityLifecycleCallbacks {
             private var started = 0
             override fun onActivityStarted(activity: Activity) {

@@ -167,6 +167,9 @@ import com.edo.app.data.formatTokens
 import com.edo.app.data.usage
 import com.edo.app.ui.openTextExternally
 import com.edo.app.agent.ApprovalDecision
+import com.edo.app.agent.FileWorkspace
+import com.edo.app.agent.SafWorkspace
+import com.edo.app.agent.Workspace
 import com.edo.app.llm.Block
 import com.edo.app.llm.Role
 import kotlinx.serialization.json.contentOrNull
@@ -317,6 +320,13 @@ fun ChatScreen(
     // --- Message list state (hoisted so bottomBar LaunchedEffect can share it) ---
     val listState = rememberLazyListState()
     val scope = rememberCoroutineScope()
+    val projContext = LocalContext.current
+    val workspace: Workspace? = remember(state.currentProject?.workspaceUri) {
+        state.currentProject?.workspaceUri?.let { uri ->
+            if (uri.startsWith("content://")) SafWorkspace(projContext.applicationContext, Uri.parse(uri))
+            else FileWorkspace(java.io.File(uri))
+        }
+    }
 
     // Whether the list should keep following new content. Off as soon as the user grabs
     // the list (so new messages/tool calls don't yank them away from what they're
@@ -654,7 +664,7 @@ fun ChatScreen(
                         itemsIndexed(chatItems, key = { _, item -> item.key }) { index, item ->
                             when (item) {
                                 is ChatItem.Msg ->
-                                    MessageBubble(item.msg, expandedToolIds) { viewingImage = it }
+                                    MessageBubble(item.msg, expandedToolIds, workspace = workspace) { viewingImage = it }
                                 is ChatItem.Compacted -> CompactionNote("Chat compacted here. ", "Continue in the new chat") {
                                     openChat(item.compaction.newThreadId, null)
                                 }
@@ -677,7 +687,7 @@ fun ChatScreen(
                         }
                         if (state.streamingText.isNotEmpty()) {
                             item("streaming") {
-                                AssistantBubble(state.streamingText, isStreaming = true, expandedIds = expandedToolIds)
+                                AssistantBubble(state.streamingText, isStreaming = true, expandedIds = expandedToolIds, workspace = workspace) { viewingImage = it }
                             }
                         }
                         if (state.pendingToolCalls.isNotEmpty()) {
@@ -1318,6 +1328,7 @@ private fun NoProjectPlaceholder(onOpenProjects: () -> Unit) {
 private fun MessageBubble(
     msg: UiMessage,
     expandedIds: MutableMap<String, Boolean>,
+    workspace: Workspace? = null,
     onImageClick: (android.graphics.Bitmap) -> Unit = {},
 ) {
     val clipboard = LocalClipboardManager.current
@@ -1397,6 +1408,8 @@ private fun MessageBubble(
                                 MarkdownText(
                                     text = text,
                                     modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
+                                    workspace = workspace,
+                                    onImageClick = onImageClick,
                                 )
                             }
                         }
@@ -1413,6 +1426,8 @@ private fun MessageBubble(
                     text = textBlocks.joinToString("\n\n") { it.text },
                     isStreaming = false,
                     expandedIds = expandedIds,
+                    workspace = workspace,
+                    onImageClick = onImageClick,
                 )
             }
         }
@@ -1458,12 +1473,14 @@ private fun AssistantBubble(
     isStreaming: Boolean,
     expandedIds: MutableMap<String, Boolean>,
     key: String = text.hashCode().toString(),
+    workspace: Workspace? = null,
+    onImageClick: (android.graphics.Bitmap) -> Unit = {},
 ) {
     Row(Modifier.fillMaxWidth()) {
         // No bubble: assistant replies sit directly on the background, full width.
         Surface(color = Color.Transparent, modifier = Modifier.weight(1f)) {
             Column(modifier = Modifier.padding(horizontal = 4.dp, vertical = 6.dp)) {
-                MarkdownText(text = text)
+                MarkdownText(text = text, workspace = workspace, loadImages = !isStreaming, onImageClick = onImageClick)
                 if (isStreaming) {
                     Text(
                         text = "▌",

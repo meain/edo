@@ -1,6 +1,13 @@
 package com.edo.app.ui.chat
 
+import android.graphics.Bitmap
+import android.graphics.drawable.BitmapDrawable
+import android.net.Uri
+import android.util.Base64
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.border
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
@@ -21,6 +28,14 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.remember
+import coil.compose.AsyncImage
+import coil.compose.AsyncImagePainter
+import coil.compose.rememberAsyncImagePainter
+import coil.request.ImageRequest
+import androidx.compose.ui.geometry.isSpecified
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
+import com.edo.app.agent.Workspace
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
@@ -81,27 +96,99 @@ private val markdownParser: Parser = Parser.builder()
     )
     .build()
 
+private data class MdCtx(
+    val workspace: Workspace? = null,
+    val basePath: String = "",
+    val loadImages: Boolean = true,
+    val onImageClick: ((Bitmap) -> Unit)? = null,
+)
+
 /** CommonMark + GFM (tables, strikethrough, task lists) renderer for chat messages. */
 @Composable
 fun MarkdownText(
     text: String,
     modifier: Modifier = Modifier,
+    workspace: Workspace? = null,
+    basePath: String = "",
+    loadImages: Boolean = true,
+    onImageClick: ((Bitmap) -> Unit)? = null,
 ) {
     val doc = remember(text) { markdownParser.parse(text) }
-    Column(modifier = modifier) { RenderBlocks(doc, tight = false) }
+    val ctx = remember(workspace, basePath, loadImages, onImageClick) { MdCtx(workspace, basePath, loadImages, onImageClick) }
+    Column(modifier = modifier) { RenderBlocks(doc, tight = false, ctx = ctx) }
+}
+
+/** Resolve a markdown image destination to a Coil model. Local paths only ever go through
+ *  [Workspace.uriFor] (inherits safeSegments + canonical containment); content:// and
+ *  absolute/file:// destinations are rejected. Remote http(s) and small data: URIs pass through. */
+private fun resolveImageModel(dest: String, ctx: MdCtx): Any? {
+    val d = dest.trim()
+    if (d.startsWith("https://") || d.startsWith("http://")) return d
+    if (d.startsWith("data:image/")) {
+        val comma = d.indexOf(',')
+        if (comma < 0 || comma > 200 || d.length > 2_800_000) return null
+        if (!d.substring(0, comma).endsWith(";base64")) return null
+        return runCatching { Base64.decode(d.substring(comma + 1), Base64.DEFAULT) }.getOrNull()
+    }
+    if (d.contains("://")) return null
+    val path = d.substringBefore('#').substringBefore('?').trimStart('/')
+    if (path.isEmpty()) return null
+    val parts = ArrayDeque<String>()
+    for (seg in (ctx.basePath.trim('/') + "/" + path).split('/')) {
+        when (seg) { "", "." -> Unit; ".." -> { if (parts.isEmpty()) return null; parts.removeLast() }; else -> parts.addLast(seg) }
+    }
+    val rel = parts.joinToString("/")
+    if (rel.isEmpty()) return null
+    return ctx.workspace?.uriFor(rel)
+}
+
+@Composable
+private fun MarkdownImage(image: Image, ctx: MdCtx) {
+    val context = LocalContext.current
+    val alt = remember(image) { image.children().filterIsInstance<MdText>().joinToString("") { it.literal } }
+    val model = if (ctx.loadImages) remember(image.destination, ctx) { resolveImageModel(image.destination, ctx) } else null
+    if (model == null) {
+        Text("🖼 ${alt.ifBlank { image.destination }}", style = MaterialTheme.typography.bodyMedium,
+            color = MaterialTheme.colorScheme.primary, modifier = Modifier.clickable {
+                runCatching { context.startActivity(android.content.Intent(android.content.Intent.ACTION_VIEW, Uri.parse(image.destination))) }
+            }.padding(vertical = 4.dp))
+        return
+    }
+    val request = remember(model) {
+        ImageRequest.Builder(context).data(model).crossfade(true)
+            // Wikimedia (and others) reject generic OkHttp UAs with 403.
+            .setHeader("User-Agent", "Edo/3.0.1 (Android) Coil")
+            .setHeader("Accept", "image/*,*/*;q=0.8")
+            .build()
+    }
+    val painter = rememberAsyncImagePainter(request)
+    val state = painter.state
+    Column {
+        androidx.compose.foundation.Image(painter = painter, contentDescription = alt.ifBlank { null },
+            contentScale = ContentScale.FillWidth,
+            modifier = Modifier.fillMaxWidth()
+                .then(if (state is AsyncImagePainter.State.Success) Modifier else Modifier.height(180.dp))
+                .clip(RoundedCornerShape(10.dp)).background(MaterialTheme.colorScheme.surfaceContainer)
+                .clickable(enabled = state is AsyncImagePainter.State.Success && ctx.onImageClick != null) {
+                    val bmp = ((state as? AsyncImagePainter.State.Success)?.result?.drawable as? BitmapDrawable)?.bitmap
+                    if (bmp != null) ctx.onImageClick?.invoke(bmp)
+                })
+        if (state is AsyncImagePainter.State.Error) Text("🖼 ${alt.ifBlank { image.destination }}",
+            style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
+    }
 }
 
 private fun Node.children(): Sequence<Node> = generateSequence(firstChild) { it.next }
 
 @Composable
-private fun RenderBlocks(parent: Node, tight: Boolean) {
+private fun RenderBlocks(parent: Node, tight: Boolean, ctx: MdCtx = MdCtx()) {
     Column(verticalArrangement = Arrangement.spacedBy(if (tight) 2.dp else 8.dp)) {
-        for (child in parent.children()) RenderBlock(child)
+        for (child in parent.children()) RenderBlock(child, ctx)
     }
 }
 
 @Composable
-private fun RenderBlock(node: Node) {
+private fun RenderBlock(node: Node, ctx: MdCtx = MdCtx()) {
     when (node) {
         is Heading -> {
             val style = when (node.level) {
@@ -117,13 +204,13 @@ private fun RenderBlock(node: Node) {
             )
         }
 
-        is Paragraph -> Text(rememberInline(node), style = MaterialTheme.typography.bodyLarge)
+        is Paragraph -> ParagraphView(node, ctx)
 
         is FencedCodeBlock -> CodeBlockView(node.literal.trimEnd('\n'))
         is IndentedCodeBlock -> CodeBlockView(node.literal.trimEnd('\n'))
 
-        is BulletList -> ListView(node, ordered = false, start = 1)
-        is OrderedList -> ListView(node, ordered = true, start = node.markerStartNumber ?: 1)
+        is BulletList -> ListView(node, ordered = false, start = 1, ctx = ctx)
+        is OrderedList -> ListView(node, ordered = true, start = node.markerStartNumber ?: 1, ctx = ctx)
 
         is BlockQuote -> Row(Modifier.height(IntrinsicSize.Min)) {
             Box(
@@ -136,7 +223,7 @@ private fun RenderBlock(node: Node) {
             Box(Modifier.weight(1f)) {
                 androidx.compose.runtime.CompositionLocalProvider(
                     LocalContentColor provides LocalContentColor.current.copy(alpha = 0.8f),
-                ) { RenderBlocks(node, tight = false) }
+                ) { RenderBlocks(node, tight = false, ctx = ctx) }
             }
         }
 
@@ -159,7 +246,24 @@ private fun RenderBlock(node: Node) {
 }
 
 @Composable
-private fun ListView(list: ListBlock, ordered: Boolean, start: Int) {
+private fun ParagraphView(node: Paragraph, ctx: MdCtx) {
+    val topImages = node.children().toList().filterIsInstance<Image>()
+    if (topImages.isEmpty()) { Text(rememberInline(node), style = MaterialTheme.typography.bodyLarge); return }
+    // Split at top-level images so they render in place, mid-paragraph included.
+    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        val segment = mutableListOf<Node>()
+        for (child in node.children()) {
+            if (child is Image) {
+                if (segment.isNotEmpty()) { Text(rememberInlineNodes(segment.toList()), style = MaterialTheme.typography.bodyLarge); segment.clear() }
+                MarkdownImage(child, ctx)
+            } else segment.add(child)
+        }
+        if (segment.isNotEmpty()) Text(rememberInlineNodes(segment.toList()), style = MaterialTheme.typography.bodyLarge)
+    }
+}
+
+@Composable
+private fun ListView(list: ListBlock, ordered: Boolean, start: Int, ctx: MdCtx = MdCtx()) {
     val tight = list.isTight
     Column(verticalArrangement = Arrangement.spacedBy(if (tight) 2.dp else 6.dp)) {
         var index = start
@@ -177,7 +281,7 @@ private fun ListView(list: ListBlock, ordered: Boolean, start: Int) {
                     style = MaterialTheme.typography.bodyLarge,
                     modifier = Modifier.width(if (ordered) 30.dp else if (isTask) 0.dp else 20.dp),
                 )
-                Box(Modifier.weight(1f)) { RenderBlocks(item, tight) }
+                Box(Modifier.weight(1f)) { RenderBlocks(item, tight, ctx) }
             }
             index++
         }
@@ -284,6 +388,15 @@ private fun rememberInline(parent: Node): AnnotatedString {
     val linkColor = MaterialTheme.colorScheme.primary
     return remember(parent, codeBg, linkColor) {
         buildAnnotatedString { appendInlines(parent, codeBg, linkColor) }
+    }
+}
+
+@Composable
+private fun rememberInlineNodes(nodes: List<Node>): AnnotatedString {
+    val codeBg = MaterialTheme.colorScheme.surfaceContainerHigh
+    val linkColor = MaterialTheme.colorScheme.primary
+    return remember(nodes, codeBg, linkColor) {
+        buildAnnotatedString { nodes.forEach { appendInline(it, codeBg, linkColor) } }
     }
 }
 
